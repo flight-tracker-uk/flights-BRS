@@ -22,7 +22,7 @@ HASH_PATH = CACHE_DIR / "previous_hashes.json"
 # A leg is deleted from D1 only after this many consecutive nightly scrapes
 # found no qualifying flights. A single empty scrape isn't trustworthy: Google
 # sometimes serves CI an empty page for a date that does have flights (card #777).
-EMPTY_RUNS_BEFORE_DELETE = 3
+EMPTY_RUNS_BEFORE_DELETE = 5
 
 
 def escape_sql(val) -> str:
