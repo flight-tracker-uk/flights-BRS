@@ -11,7 +11,7 @@ from datetime import date, datetime
 from typing import Callable, Optional
 
 from cache_db import FlightCache, _parse_time_to_minutes
-from google_flights import search_flights
+from google_flights import search_flights, GoogleUnavailableError
 from rate_limiter import RateLimiter, AbortError
 from config import CHROME_VERSIONS, CONSENT_COOKIES
 
@@ -278,6 +278,18 @@ def run_refresh(
             stats.completed += 1
             stats.destinations_searched.add(d if direction == "outbound" else o)
             stats.dates_searched.add(flight_date)
+
+        except GoogleUnavailableError as e:
+            # Google refused this search (bot-check page or ErrorResponse), so we
+            # learned nothing about the leg. Record an error: export keeps D1's
+            # last good data and doesn't advance the empty-run counter. No long
+            # backoff, no retry and no abort count: refusals come in waves at
+            # rates up to ~75%, and a minute's wait per leg would push the job
+            # past its time limit. Fizzy #795.
+            stats.scrape_time += time.time() - scrape_start
+            logger.warning(f"Google unavailable {o}->{d} {flight_date} {direction}: {e}")
+            cache.record_search(o, d, flight_date, direction, status="error", error_msg=str(e))
+            stats.failed += 1
 
         except (AssertionError, Exception) as e:
             stats.scrape_time += time.time() - scrape_start

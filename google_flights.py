@@ -13,19 +13,40 @@ logger = logging.getLogger(__name__)
 _default_cookie = CONSENT_COOKIES[0]
 _default_chrome = CHROME_VERSIONS[0]
 
-# Google sometimes answers with a ~80KB "Verifying..." bot-check page instead of
-# results, still as HTTP 200. fast-flights finds no flights in it, so it used to
-# be recorded as no_results: about 1 in 60 requests locally, and far more often
-# from CI runners. Every real results page (empty or not) has a "Search results"
-# section; the check page doesn't. See Fizzy #795.
+# A page with no flights only means "no flights" if Google actually answered
+# the search. It often doesn't, and fast-flights can't tell, so these were
+# recorded as no_results (Fizzy #795):
+#   - a ~80KB "Verifying your request..." bot-check page (HTTP 200) with no
+#     "Search results" section at all
+#   - a normal-looking results page whose search data (the ds:1 block) is a
+#     travel.frontend.flights.ErrorResponse. From GitHub runners this is
+#     common: up to ~75% of requests at busy times, far fewer overnight.
+# A genuine empty day is a normal page with a real search response.
 RESULTS_PAGE_MARKER = "Search results"
-VERIFY_ATTEMPTS = 4
-# Counts bot-check pages seen this process, for the run report.
+ERROR_RESPONSE_MARKER = "flights.ErrorResponse"
+# One quick retry: in CI tests, retries 3-10s later recovered only ~15-25% of
+# blocked searches, so more attempts just slow the job toward its time limit.
+UNAVAILABLE_ATTEMPTS = 2
+# Counts of refused searches this process, for the run report.
 verification_pages_seen = 0
+error_responses_seen = 0
 
 
-class GoogleVerificationError(Exception):
-    """Google kept serving its bot-check page instead of results."""
+class GoogleUnavailableError(Exception):
+    """Google didn't answer the search (bot-check page or ErrorResponse)."""
+
+
+# Old name, kept so nothing importing it breaks.
+GoogleVerificationError = GoogleUnavailableError
+
+
+def _refusal_kind(html: str) -> Optional[str]:
+    """Why a page with no flights isn't a real answer, or None if it is one."""
+    if RESULTS_PAGE_MARKER not in html:
+        return "verification page"
+    if ERROR_RESPONSE_MARKER in html:
+        return "error response"
+    return None
 
 
 def _get_patched_fetch(cookie_str: str, chrome_version: str, last: dict = None):
@@ -68,12 +89,13 @@ def search_flights(
     """
     Search Google Flights for one-way flights.
 
-    Returns a fast_flights Result object, or None when Google's results page
-    genuinely lists no flights. Raises GoogleVerificationError if Google keeps
-    serving its bot-check page, so the caller records an error, which keeps
-    the existing data, rather than "no flights" (Fizzy #795).
+    Returns a fast_flights Result object, or None when Google answered the
+    search and there are genuinely no flights. Raises GoogleUnavailableError if
+    Google refused the search (bot-check page or ErrorResponse) on every
+    attempt, so the caller records an error, which keeps the existing data,
+    rather than "no flights" (Fizzy #795).
     """
-    global verification_pages_seen
+    global verification_pages_seen, error_responses_seen
     import fast_flights.core as _core
     from fast_flights import FlightData, Passengers, get_flights
 
@@ -82,7 +104,8 @@ def search_flights(
     original_fetch = _core.fetch
 
     try:
-        for attempt in range(VERIFY_ATTEMPTS):
+        kind = None
+        for attempt in range(UNAVAILABLE_ATTEMPTS):
             last = {}
             _core.fetch = _get_patched_fetch(cookie, chrome, last)
             try:
@@ -96,20 +119,24 @@ def search_flights(
             except RuntimeError as e:
                 if "No flights found" not in str(e):
                     raise
-                if RESULTS_PAGE_MARKER in last.get("html", ""):
-                    return None  # a real results page with no flights on it
-            # Bot-check page: wait briefly, switch fingerprint and cookie, try again.
-            verification_pages_seen += 1
+                kind = _refusal_kind(last.get("html", ""))
+                if kind is None:
+                    return None  # Google answered: genuinely no flights
+            # Google refused the search: wait briefly, switch fingerprint and cookie, retry.
+            if kind == "verification page":
+                verification_pages_seen += 1
+            else:
+                error_responses_seen += 1
             logger.warning(
-                f"Google verification page for {from_airport}->{to_airport} {date} "
-                f"(attempt {attempt + 1}/{VERIFY_ATTEMPTS})"
+                f"Google {kind} for {from_airport}->{to_airport} {date} "
+                f"(attempt {attempt + 1}/{UNAVAILABLE_ATTEMPTS})"
             )
-            if attempt + 1 < VERIFY_ATTEMPTS:
-                time.sleep(2 ** (attempt + 1) + random.uniform(0, 1))
+            if attempt + 1 < UNAVAILABLE_ATTEMPTS:
+                time.sleep(2 + random.uniform(0, 1))
                 cookie = random.choice(CONSENT_COOKIES)
                 chrome = random.choice(CHROME_VERSIONS)
-        raise GoogleVerificationError(
-            f"Google served its verification page {VERIFY_ATTEMPTS} times in a row"
+        raise GoogleUnavailableError(
+            f"Google refused the search ({kind}) {UNAVAILABLE_ATTEMPTS} times in a row"
         )
     finally:
         _core.fetch = original_fetch

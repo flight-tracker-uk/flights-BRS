@@ -107,10 +107,11 @@ def main() -> int:
     print(report, flush=True)
     logger.info(report)
 
-    # Bot-check pages Google served instead of results (retried, never recorded
-    # as "no flights"). Fizzy #795.
+    # Searches Google refused (bot-check page or ErrorResponse). Retried once,
+    # then recorded as errors, never as "no flights". Fizzy #795.
     import google_flights
     print(f"Google verification pages: {google_flights.verification_pages_seen}", flush=True)
+    print(f"Google error responses: {google_flights.error_responses_seen}", flush=True)
 
     db_stats = cache.get_stats()
     print(f"\nDatabase totals: {db_stats['searches']} searches, {db_stats['flights']} flights, {db_stats['routes']} routes")
